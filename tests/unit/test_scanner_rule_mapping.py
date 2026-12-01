@@ -34,6 +34,7 @@ def test_supported_rule_set():
         "B301": C.INSECURE_DESERIALIZATION,
         "B302": C.INSECURE_DESERIALIZATION,
         "B506": C.INSECURE_DESERIALIZATION,
+        "B614": C.INSECURE_DESERIALIZATION,
     }
 
 

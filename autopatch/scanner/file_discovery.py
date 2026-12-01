@@ -35,6 +35,37 @@ DEFAULT_EXCLUDED_DIRS = frozenset(
 )
 
 
+# Never project source, so never reported when skipped.
+_SILENT_DIRS = frozenset(
+    {".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+_DIR_KINDS = {
+    ".venv": "virtual environment", "venv": "virtual environment", ".env": "virtual environment",
+    "env": "virtual environment", "site-packages": "installed packages",
+    "node_modules": "installed packages", ".tox": "tool environment", ".nox": "tool environment",
+    ".eggs": "build output", "build": "build output", "dist": "build output",
+    "htmlcov": "coverage report",
+}  # fmt: skip
+MAX_PROBE_ENTRIES = 5_000  # bound the look inside a skipped folder
+
+
+def _default_skip_reason(name: str) -> str:
+    kind = _DIR_KINDS.get(name, "build output" if name.endswith(".egg-info") else "generated files")
+    return f"skipped by default ({kind}); scan this folder directly to include it"
+
+
+def _contains_python(directory: Path) -> bool:
+    """True if ``directory`` holds a ``.py`` file (bounded, no links followed)."""
+    seen = 0
+    for _, _, filenames in os.walk(directory, followlinks=False):
+        seen += 1 + len(filenames)
+        if any(name.endswith(".py") for name in filenames):
+            return True
+        if seen > MAX_PROBE_ENTRIES:
+            return True  # too large to check: report it rather than hide it
+    return False
+
+
 @dataclass(frozen=True)
 class SkippedPath:
     path: str  # POSIX path relative to the root
@@ -54,8 +85,10 @@ class DiscoveryResult:
 def resolve_root(root: str | os.PathLike[str]) -> Path:
     path = Path(root)
     try:
-        resolved = path.resolve(strict=True)
+        resolved: Path | None = path.resolve(strict=True)
     except (FileNotFoundError, OSError):
+        resolved = None
+    if resolved is None:  # raised outside the handler: no chained OSError
         raise ScanTargetError(f"project directory does not exist: {path}") from None
     if not resolved.is_dir():
         raise ScanTargetError(f"project path is not a directory: {path}")
@@ -113,9 +146,12 @@ def discover_python_files(
         for name in sorted(dirnames):
             full = current / name
             rel = full.relative_to(base).as_posix()
-            if name in DEFAULT_EXCLUDED_DIRS or name.endswith(".egg-info"):
-                continue
             if is_excluded(rel, patterns):
+                continue  # excluded by the user: no report needed
+            if name in DEFAULT_EXCLUDED_DIRS or name.endswith(".egg-info"):
+                # Not silent: a default-skipped folder with Python files is reported.
+                if name not in _SILENT_DIRS and not full.is_symlink() and _contains_python(full):
+                    skipped.append(SkippedPath(rel, _default_skip_reason(name)))
                 continue
             if full.is_symlink():
                 skipped.append(SkippedPath(rel, "symlinked directory not followed"))
