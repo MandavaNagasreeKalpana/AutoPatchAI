@@ -31,11 +31,13 @@ from .ast_context import (
     module_imports,
     parse_source,
 )
+from .ast_rules import run_ast_rules
 from .bandit_runner import MAX_DETAIL, MAX_ISSUE_TEXT, BanditIssue, BanditRun, run_bandit, safe_test_name, skip_reason
 from .errors import ScannerError, clean_text, describe_validation_error, redact_secrets, safe_error_message
 from .file_discovery import DiscoveryResult, discover_python_files
 from .rule_mapping import (
     CATEGORY_EXPLANATIONS,
+    AUTOPATCH_AST,
     CONFIDENCE_SCORES,
     REDACT_LITERALS,
     RuleKind,
@@ -70,9 +72,11 @@ class ScannerAgent:
         exclude: Iterable[str] = (),
         ignore_nosec: bool = False,
         runner: BanditRunner = run_bandit,
+        ast_rules: bool = True,
     ) -> None:
         self.exclude = tuple(exclude)
         self.ignore_nosec = ignore_nosec
+        self.ast_rules = ast_rules  # AutoPatch's own checks for Bandit's gaps
         self._runner = runner
 
     def scan(self, project_root: str | os.PathLike[str]) -> ScanResult:
@@ -84,14 +88,20 @@ class ScannerAgent:
         discovery = discover_python_files(project_root, self.exclude)
         run = self._runner(discovery.files, ignore_nosec=self.ignore_nosec)
 
-        converter = _Converter(discovery, _credential_ranges(run.issues))
+        converter = _Converter(discovery)
         findings: list[Finding] = []
         related: list[Finding] = []
         ignored: list[IgnoredIssue] = []
         # A runner's output is untrusted even when it bypassed parse_issue().
         errors = [clean_text(redact_secrets(clean_text(m, 4 * MAX_DETAIL)), MAX_DETAIL) for m in run.malformed]
 
-        for issue in run.issues:
+        issues = list(run.issues)
+        if self.ast_rules:
+            issues += self._ast_issues(discovery, run.issues, converter, errors)
+        # Set before any conversion: redacted views are built lazily per file.
+        converter.set_credential_ranges(_credential_ranges(issues))
+
+        for issue in issues:
             try:
                 kind, item = converter.convert(issue)
             except _ConversionError as exc:
@@ -140,6 +150,55 @@ class ScannerAgent:
         # Raised outside the ``except`` block, so neither ``__cause__`` nor
         # ``__context__`` keeps the original error (whose input is source code).
         raise ScannerError(f"scan result could not be assembled: {problem}") from None
+
+
+    def _ast_issues(
+        self,
+        discovery: DiscoveryResult,
+        bandit_issues: Sequence[BanditIssue],
+        converter: _Converter,
+        errors: list[str],
+    ) -> list[BanditIssue]:
+        """AutoPatch AST rule hits, as issues. A hit on a line where Bandit
+        already reported a supported issue of the same category is dropped."""
+        covered: set[tuple[Path, int, object]] = set()
+        for issue in bandit_issues:
+            spec = rule_spec(issue.test_id)
+            if spec is not None and classify_rule(issue.test_id) is RuleKind.SUPPORTED:
+                try:
+                    covered.add((Path(issue.filename).resolve(), issue.line, spec.category))
+                except OSError:
+                    continue
+        found: list[BanditIssue] = []
+        for path in discovery.files:
+            try:
+                parsed = converter.source(path)
+            except OSError as exc:
+                errors.append(
+                    f"could not read {discovery.relative(path)} for AutoPatch AST rules: "
+                    f"{safe_error_message(exc)}"
+                )
+                continue
+            for hit in run_ast_rules(parsed, ignore_nosec=self.ignore_nosec):
+                spec = rule_spec(hit.rule_id)
+                assert spec is not None
+                if (path, hit.line, spec.category) in covered:
+                    continue
+                found.append(
+                    BanditIssue(
+                        filename=str(path),
+                        test_id=hit.rule_id,
+                        test_name=spec.bandit_name,
+                        severity=hit.severity,
+                        confidence=hit.confidence,
+                        text=hit.text,
+                        line=hit.line,
+                        line_range=tuple(range(hit.line, hit.end_line + 1)),
+                        col_offset=hit.col,
+                        cwe_id=hit.cwe_id,
+                    )
+                )
+        return found
 
 
 def _credential_ranges(issues: Iterable[BanditIssue]) -> dict[Path, list[tuple[int, int]]]:
@@ -191,6 +250,15 @@ class _Converter:
         if not path.is_relative_to(self.root):
             return None
         return path.relative_to(self.root).as_posix()
+
+    def set_credential_ranges(self, ranges: Mapping[Path, Sequence[tuple[int, int]]]) -> None:
+        if self._redactions:
+            raise RuntimeError("credential ranges must be set before any finding is converted")
+        self._credential_ranges = ranges
+
+    def source(self, path: Path) -> ParsedSource:
+        """Parsed source of a scanned file, read once (read-only access)."""
+        return self._source(path)
 
     def _source(self, path: Path) -> ParsedSource:
         if path not in self._sources:
@@ -264,7 +332,7 @@ class _Converter:
         description = clean_text(issue.text, MAX_ISSUE_TEXT) or spec.title
         if spec.category in REDACT_LITERALS:
             # Bandit's text for B105-B107 quotes the secret value: keep the prefix only.
-            description = description.split(":", 1)[0].strip() + " (literal value redacted)"
+            description = description.split(":", 1)[0].strip().rstrip(".") + " (literal value redacted)"
         description = _QUOTED.sub(WITHHELD, description)
         description = redact_secrets(redaction.scrub(description))
         description = bound_text(" ".join(description.split()), MAX_TEXT_CHARS) or spec.title
@@ -273,7 +341,8 @@ class _Converter:
         snippet = bound_text(extract_snippet(display_lines, line, end_line), MAX_CODE_CHARS)
         explanation = CATEGORY_EXPLANATIONS[spec.category] + (
             # Bandit's test name only if it is a plain identifier (untrusted metadata).
-            f" Detected by Bandit {issue.test_id} ({safe_test_name(issue.test_name) or spec.bandit_name})"
+            f" Detected by {'AutoPatch AST rule' if spec.engine == AUTOPATCH_AST else 'Bandit'} {issue.test_id} "
+            f"({safe_test_name(issue.test_name) or spec.bandit_name})"
             + (f", CWE-{issue.cwe_id}." if issue.cwe_id else ".")
         )
         if parsed.error:
@@ -302,5 +371,5 @@ class _Converter:
             code_snippet=snippet,
             ast_context=context,
             confidence=CONFIDENCE_SCORES.get(issue.confidence, 0.3),
-            scanner="bandit",
+            scanner=spec.engine,
         )

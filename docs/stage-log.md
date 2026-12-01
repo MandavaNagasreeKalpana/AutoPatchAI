@@ -234,3 +234,46 @@ An independent read-only audit returned **APPROVE AFTER SPECIFIC FIXES**. The fi
 **Verified:** `uv run pytest -v` gives 659 passed and 3 skipped. That is the 424 M0–M3A tests unchanged, plus 235 patcher tests (previously 158).
 - **Integration:** all 9 benchmark samples now patch successfully using real scanner findings. For creds-001/002/003, context building succeeds, no `fake-benchmark-*` value reaches the prompt, and ordinary identifiers and values stay visible.
 - **Checks:** `git diff --check` and `uv lock --check` passed. No dependencies were added, and no M0–M3A file or benchmark sample changed.
+
+---
+
+## M2.1: Scanner Agent gap fixes (branch `feature/scanner-gap-fixes`)
+
+**Why:** a live probe (2026-12-01) showed the scanner missed common unsafe
+loaders and non-password secrets, ignored Bandit's PyTorch check, and skipped
+`build/`, `env/` and similar folders without reporting them.
+
+**Built (all inside `autopatch/scanner/`):**
+- `rule_mapping.py`: B614 `pytorch_load` mapped to insecure deserialization; new
+  `AST_RULES` table (AP105, AP106, AP301, AP302, AP303) with an `engine` field.
+- `ast_rules.py` (new): AST-only checks with import/alias resolution and `# nosec`
+  support:
+  - AP301 `yaml.unsafe_load` / `unsafe_load_all` / `load_all` without SafeLoader
+  - AP302 `numpy.load(allow_pickle=True)`
+  - AP303 `joblib.load`
+  - AP105 hardcoded secret bound to a key/secret-looking name that Bandit's
+    password rule ignores
+  - AP106 literal in a known access-token format
+- `scanner.py`: runs the AST rules on every scanned file (parsed once), drops
+  hits that duplicate a Bandit finding of the same category on the same line,
+  and labels findings `scanner: "autopatch-ast"`. `ScannerAgent(ast_rules=False)`
+  disables them.
+- `file_discovery.py`: default-skipped folders that contain Python files are
+  listed in `skipped_files` with a reason (VCS/cache folders stay silent).
+- Patch Generator safety (`patch_generator/safety.py`): `joblib.load`,
+  `pandas.read_pickle`, `numpy.load(allow_pickle=True)` and `torch.load` without
+  `weights_only=True` count as unsafe deserialization, so a fix may keep
+  `np.load` / `torch.load` in their safe form.
+
+**Tests:** `tests/unit/test_scanner_ast_rules.py` (60) and
+`tests/integration/test_scanner_gap_fixes.py` (10, real Bandit and mocked Groq).
+Two existing tests updated: the supported-rule set now includes B614, and one
+fake-runner leak test runs with `ast_rules=False`.
+
+**Verified:** 821 passed, 3 skipped. Benchmark: 9/9 with the same rules and
+lines, and scan JSON identical to before. `git diff --check` and
+`uv lock --check` passed. No dependencies added.
+
+**Known limits:** `yaml.full_load`, `pickle`-based loaders in other libraries
+(e.g. `dill` via aliases Bandit misses, `cloudpickle`) and secrets in names that
+do not look secret are still not detected. AST rules see one file at a time.

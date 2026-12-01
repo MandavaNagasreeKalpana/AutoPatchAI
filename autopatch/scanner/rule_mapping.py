@@ -1,9 +1,12 @@
-"""The single place where Bandit rules are mapped to AutoPatch categories.
+"""The single place where scanner rules are mapped to AutoPatch categories.
 
 * ``SUPPORTED_RULES`` become :class:`~autopatch.models.Finding` objects.
 * ``RELATED_RULES`` are reported separately as informational findings. They
   point at a risky capability (e.g. ``import pickle``) but not at a specific
   vulnerable call, so they are not sent for patching.
+* ``AST_RULES`` are AutoPatch's own AST checks (``autopatch/scanner/ast_rules.py``)
+  for vulnerable calls and secrets Bandit does not flag. Their IDs start with
+  ``AP`` so they can never be confused with Bandit IDs.
 * Every other Bandit rule is *unsupported*. It is listed as ignored and never
   assigned one of our categories.
 
@@ -28,12 +31,17 @@ _CREDS = VulnerabilityCategory.HARDCODED_CREDENTIALS
 _DESER = VulnerabilityCategory.INSECURE_DESERIALIZATION
 
 
+BANDIT = "bandit"
+AUTOPATCH_AST = "autopatch-ast"
+
+
 @dataclass(frozen=True)
 class RuleSpec:
     rule_id: str
-    bandit_name: str
+    bandit_name: str  # Bandit's check name, or the AutoPatch AST rule name
     category: VulnerabilityCategory
     title: str
+    engine: str = BANDIT  # which detector reports this rule
 
 
 def _index(*specs: RuleSpec) -> MappingProxyType[str, RuleSpec]:
@@ -48,7 +56,21 @@ SUPPORTED_RULES = _index(
     RuleSpec("B301", "pickle", _DESER, "pickle/dill deserialization of untrusted data"),
     RuleSpec("B302", "marshal", _DESER, "marshal deserialization of untrusted data"),
     RuleSpec("B506", "yaml_load", _DESER, "yaml.load with an unsafe loader"),
+    RuleSpec("B614", "pytorch_load", _DESER, "torch.load without weights_only=True"),
 )
+
+AST_RULES = _index(
+    RuleSpec("AP105", "hardcoded_secret_string", _CREDS,
+             "Hardcoded secret bound to a key/secret-looking name", AUTOPATCH_AST),
+    RuleSpec("AP106", "hardcoded_token_format", _CREDS,
+             "String literal in a known access-token format", AUTOPATCH_AST),
+    RuleSpec("AP301", "yaml_unsafe_load", _DESER,
+             "yaml.unsafe_load / load_all with an unsafe loader", AUTOPATCH_AST),
+    RuleSpec("AP302", "numpy_load_allow_pickle", _DESER,
+             "numpy.load with allow_pickle=True", AUTOPATCH_AST),
+    RuleSpec("AP303", "joblib_load", _DESER,
+             "joblib.load (pickle-based model/data loading)", AUTOPATCH_AST),
+)  # fmt: skip
 
 RELATED_RULES = _index(
     RuleSpec("B403", "import_pickle", _DESER, "Import of a pickle-family module"),
@@ -73,7 +95,7 @@ class RuleKind(StrEnum):
 
 
 def classify_rule(rule_id: str) -> RuleKind:
-    if rule_id in SUPPORTED_RULES:
+    if rule_id in SUPPORTED_RULES or rule_id in AST_RULES:
         return RuleKind.SUPPORTED
     if rule_id in RELATED_RULES:
         return RuleKind.RELATED
@@ -81,7 +103,7 @@ def classify_rule(rule_id: str) -> RuleKind:
 
 
 def rule_spec(rule_id: str) -> RuleSpec | None:
-    return SUPPORTED_RULES.get(rule_id) or RELATED_RULES.get(rule_id)
+    return SUPPORTED_RULES.get(rule_id) or AST_RULES.get(rule_id) or RELATED_RULES.get(rule_id)
 
 
 # Bandit's ordinal confidence mapped to the 0..1 scale used by Finding.

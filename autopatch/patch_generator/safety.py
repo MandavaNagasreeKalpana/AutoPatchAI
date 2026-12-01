@@ -37,12 +37,30 @@ from autopatch.common.sensitive import key_literal_ids, name_like_values
 from .errors import PatchSyntaxError, UnsafePatchError
 from .secrets import credential_literals, is_str_literal, literal_value
 
+NUMPY_PICKLE_LOAD = "numpy.load(allow_pickle=True)"
+TORCH_UNSAFE_LOAD = "torch.load(without weights_only=True)"
+_TORCH_LOADS = frozenset({"torch.load", "torch.serialization.load"})
+
+
+def _keyword_is_true(call: ast.Call, name: str, position: int | None = None) -> bool:
+    for keyword in call.keywords:
+        if keyword.arg == name:
+            return isinstance(keyword.value, ast.Constant) and keyword.value.value is True
+    if position is not None and len(call.args) > position:
+        value = call.args[position]
+        return isinstance(value, ast.Constant) and value.value is True
+    return False
+
+
 UNSAFE_DESERIALIZATION = frozenset(
     {
         "pickle.load", "pickle.loads", "pickle.Unpickler", "_pickle.loads", "cPickle.loads",
         "dill.load", "dill.loads", "marshal.load", "marshal.loads", "shelve.open",
         "yaml.load", "yaml.unsafe_load", "yaml.full_load", "yaml.load_all", "yaml.unsafe_load_all",
-        "jsonpickle.decode",
+        "jsonpickle.decode", "joblib.load", "sklearn.externals.joblib.load", "pandas.read_pickle",
+        # Call-level labels: unsafe only with these arguments (see dangerous_references),
+        # so a fix that keeps the call but makes it safe is accepted.
+        NUMPY_PICKLE_LOAD, TORCH_UNSAFE_LOAD,
     }
 )
 DANGEROUS_NAMES = UNSAFE_DESERIALIZATION | frozenset(
@@ -125,7 +143,12 @@ def dangerous_references(tree: ast.AST) -> list[tuple[str, int]]:
             if name and _is_dangerous(name) and id(node) not in safe_yaml:
                 found.append((name, node.lineno))
         elif isinstance(node, ast.Call):
-            if _dotted(node.func, aliases) == "getattr" and len(node.args) >= 2:
+            callee = _dotted(node.func, aliases)
+            if callee == "numpy.load" and _keyword_is_true(node, "allow_pickle", 2):
+                found.append((NUMPY_PICKLE_LOAD, node.lineno))
+            elif callee in _TORCH_LOADS and not _keyword_is_true(node, "weights_only"):
+                found.append((TORCH_UNSAFE_LOAD, node.lineno))
+            if callee == "getattr" and len(node.args) >= 2:
                 attr = node.args[1]
                 if not (isinstance(attr, ast.Constant) and isinstance(attr.value, str)):
                     found.append(("getattr(<computed name>)", node.lineno))

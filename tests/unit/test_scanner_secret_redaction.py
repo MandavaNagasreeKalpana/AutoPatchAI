@@ -266,7 +266,8 @@ def _leaky_id(*args, **kwargs):  # forces a Finding validation error with a secr
 def test_finding_validation_error_does_not_leak_into_scan_result(multi_project, monkeypatch):
     root, issues = multi_project
     monkeypatch.setattr(scanner_mod, "stable_finding_id", _leaky_id)
-    result = ScannerAgent(runner=FakeRunner(*issues)).scan(root)
+    # Only the fake Bandit issues are under test here (AST rules also see the secrets).
+    result = ScannerAgent(runner=FakeRunner(*issues), ast_rules=False).scan(root)
     assert result.findings == [] and len(result.errors) == len(issues)
     assert not result.ok  # a lost finding is never reported as a clean scan
     assert "finding_id" in result.errors[0]

@@ -497,9 +497,10 @@ Validation rules:
 autopatch/scanner/
 ├─ file_discovery.py  find *.py files inside the root (skip generated dirs, exclusions, links leaving the root)
 ├─ bandit_runner.py   run Bandit in-process via its Python API; validate every result
-├─ rule_mapping.py    the ONLY place Bandit rule IDs are mapped to categories
+├─ rule_mapping.py    the ONLY place rule IDs (Bandit and AutoPatch AST) are mapped to categories
+├─ ast_rules.py       AutoPatch's own AST checks for vulnerabilities Bandit does not flag
 ├─ ast_context.py     ast.parse -> enclosing function/class span, imports, AST context
-├─ scanner.py         ScannerAgent: discovery -> Bandit -> classify -> Finding models -> ScanResult
+├─ scanner.py         ScannerAgent: discovery -> Bandit + AST rules -> classify -> Finding models -> ScanResult
 └─ errors.py          ScannerError types + secret redaction for error messages
 ```
 
@@ -509,12 +510,20 @@ The result holds `findings` (validated M1 `Finding` objects), `related_findings`
 
 ### Supported categories and rules
 
-| Category | Bandit rules (Bandit check name) |
-|---|---|
-| SQL Injection | B608 `hardcoded_sql_expressions` |
-| Hardcoded Credentials | B105 `hardcoded_password_string`, B106 `hardcoded_password_funcarg`, B107 `hardcoded_password_default` |
-| Insecure Deserialization | B301 `pickle` (pickle/dill), B302 `marshal`, B506 `yaml_load` |
-| *Related (informational, never patched)* | B403 `import_pickle` |
+| Category | Bandit rules (Bandit check name) | AutoPatch AST rules |
+|---|---|---|
+| SQL Injection | B608 `hardcoded_sql_expressions` | none |
+| Hardcoded Credentials | B105 `hardcoded_password_string`, B106 `hardcoded_password_funcarg`, B107 `hardcoded_password_default` | AP105 secret in a key/secret-looking name (`api_key`, `private_key`, `access_key` ...), AP106 literal in a known token format |
+| Insecure Deserialization | B301 `pickle` (pickle/dill), B302 `marshal`, B506 `yaml_load`, B614 `pytorch_load` | AP301 `yaml.unsafe_load` / `load_all` without SafeLoader, AP302 `numpy.load(allow_pickle=True)`, AP303 `joblib.load` |
+| *Related (informational, never patched)* | B403 `import_pickle` | none |
+
+**AutoPatch AST rules** (`autopatch/scanner/ast_rules.py`) cover vulnerable calls
+and secrets Bandit does not flag. Their IDs start with `AP`, findings carry
+`scanner: "autopatch-ast"`, imports and aliases are resolved (`import numpy as
+np`), and `# nosec` is honoured like Bandit's (`--ignore-nosec` overrides it).
+Names Bandit already checks (password, pwd, token, secret ...) are left to
+Bandit, and a hit on a line where Bandit reported the same category is dropped,
+so nothing is reported twice. `ScannerAgent(ast_rules=False)` turns them off.
 
 Every other Bandit rule is listed under `ignored_issues` and never given one of
 these categories. **B303–B306 are deliberately not mapped.** In Bandit they are
@@ -541,6 +550,10 @@ Each finding includes:
 - **Stays inside the root.**
   - Default generated directories are skipped: `.git`, `.venv`, `__pycache__`,
     `.pytest_cache`, `node_modules`, `build`, `dist`, `*.egg-info` and similar.
+    A skipped default folder that contains Python files is **reported** in
+    `skipped_files` (e.g. `build: skipped by default (build output)`), never
+    hidden silently. VCS and cache folders are not reported. To scan such a
+    folder, pass it as the project directory.
   - Symlinked directories are not followed.
   - Symlinked files are skipped.
   - Anything that resolves outside the root, including Windows junctions, is
