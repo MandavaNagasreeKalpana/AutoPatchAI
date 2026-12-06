@@ -22,6 +22,7 @@ from autopatch.models.common import MAX_CODE_CHARS, MAX_TEXT_CHARS, utc_now
 from autopatch.models.scan import IgnoredIssue, ScanResult, SkippedFile
 
 from .ast_context import (
+    AstIndex,
     ParsedSource,
     bound_text,
     build_context,
@@ -99,7 +100,7 @@ class ScannerAgent:
         if self.ast_rules:
             issues += self._ast_issues(discovery, run.issues, converter, errors)
         # Set before any conversion: redacted views are built lazily per file.
-        converter.set_credential_ranges(_credential_ranges(issues))
+        converter.set_credential_ranges(_credential_ranges(issues, converter.resolve))
 
         for issue in issues:
             try:
@@ -166,7 +167,7 @@ class ScannerAgent:
             spec = rule_spec(issue.test_id)
             if spec is not None and classify_rule(issue.test_id) is RuleKind.SUPPORTED:
                 try:
-                    covered.add((Path(issue.filename).resolve(), issue.line, spec.category))
+                    covered.add((converter.resolve(issue.filename), issue.line, spec.category))
                 except OSError:
                     continue
         found: list[BanditIssue] = []
@@ -201,14 +202,17 @@ class ScannerAgent:
         return found
 
 
-def _credential_ranges(issues: Iterable[BanditIssue]) -> dict[Path, list[tuple[int, int]]]:
+def _credential_ranges(
+    issues: Iterable[BanditIssue], resolve: Callable[[str], Path] | None = None
+) -> dict[Path, list[tuple[int, int]]]:
     """Line spans of supported credential findings, per resolved file."""
+    resolve = resolve or (lambda name: Path(name).resolve())
     ranges: dict[Path, list[tuple[int, int]]] = defaultdict(list)
     for issue in issues:
         spec = rule_spec(issue.test_id)
         if classify_rule(issue.test_id) is RuleKind.SUPPORTED and spec and spec.category in REDACT_LITERALS:
             try:
-                ranges[Path(issue.filename).resolve()].append((issue.line, issue.end_line))
+                ranges[resolve(issue.filename)].append((issue.line, issue.end_line))
             except OSError:
                 continue
     return dict(ranges)
@@ -241,10 +245,20 @@ class _Converter:
         self._sources: dict[Path, ParsedSource] = {}
         self._redactions: dict[Path, FileRedaction] = {}
         self._import_cache: dict[Path, list[str]] = {}
+        self._indexes: dict[Path, AstIndex] = {}
+        self._resolved: dict[str, Path] = {}
+
+    def resolve(self, filename: str) -> Path:
+        """``Path(filename).resolve()``, computed once per file name in this
+        scan (it is a filesystem call, and every finding needs it). Errors
+        are not cached."""
+        if filename not in self._resolved:
+            self._resolved[filename] = Path(filename).resolve()
+        return self._resolved[filename]
 
     def relative_or_none(self, filename: str) -> str | None:
         try:
-            path = Path(filename).resolve()
+            path = self.resolve(filename)
         except OSError:
             return None
         if not path.is_relative_to(self.root):
@@ -279,8 +293,17 @@ class _Converter:
             self._import_cache[path] = module_imports(self._source(path))
         return self._import_cache[path]
 
+    def _index(self, path: Path) -> AstIndex | None:
+        """Function/class/statement spans, collected once per file."""
+        if path not in self._indexes:
+            tree = self._source(path).tree
+            if tree is None:
+                return None
+            self._indexes[path] = AstIndex.build(tree)
+        return self._indexes[path]
+
     def convert(self, issue: BanditIssue) -> tuple[RuleKind, Finding | IgnoredIssue]:
-        path = Path(issue.filename).resolve()
+        path = self.resolve(issue.filename)
         if path not in self.allowed:
             raise _ConversionError(
                 f"Bandit reported {issue.test_id} for a file that was not selected for "
@@ -337,7 +360,7 @@ class _Converter:
         description = redact_secrets(redaction.scrub(description))
         description = bound_text(" ".join(description.split()), MAX_TEXT_CHARS) or spec.title
 
-        context = build_context(parsed, line, end_line, display_lines, self._imports(path))
+        context = build_context(parsed, line, end_line, display_lines, self._imports(path), self._index(path))
         snippet = bound_text(extract_snippet(display_lines, line, end_line), MAX_CODE_CHARS)
         explanation = CATEGORY_EXPLANATIONS[spec.category] + (
             # Bandit's test name only if it is a plain identifier (untrusted metadata).

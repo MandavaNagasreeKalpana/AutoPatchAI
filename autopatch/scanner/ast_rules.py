@@ -6,7 +6,10 @@ results (rule IDs are listed in ``rule_mapping.AST_RULES``):
 
 * ``AP105``: a string literal bound to a key/secret-looking name that
   Bandit's password check ignores (``api_key``, ``private_key``,
-  ``client_secret`` ...). Names Bandit already checks are skipped.
+  ``client_secret`` ...). Text values bound to names Bandit already checks
+  are skipped; *bytes* values are not, because Bandit B105-B107 only check
+  text (``password = b"..."`` would otherwise be reported by neither). If
+  Bandit does report the same line, the scanner drops the duplicate.
 * ``AP106``: a string literal in a well-known access-token format (GitHub,
   AWS, Slack, Google, OpenAI, Groq, JWT, PEM private key), whatever its name.
 * ``AP301``: ``yaml.unsafe_load`` / ``unsafe_load_all``, and ``yaml.load_all``
@@ -203,8 +206,11 @@ def _credential_hits(tree: ast.AST) -> list[AstHit]:
     named: set[int] = set()
     for name, value in _named_values(tree):
         text = _str_value(value)
-        if text is None or not name or BANDIT_PASSWORD_NAME.search(name):
-            continue  # not a literal, or left to Bandit B105-B107
+        if text is None or not name:
+            continue  # not a literal
+        is_bytes = isinstance(value, ast.Constant) and isinstance(value.value, bytes)
+        if BANDIT_PASSWORD_NAME.search(name) and not is_bytes:
+            continue  # text values under these names are Bandit B105-B107's
         if name_strength(name) == STRONG and looks_like_secret_value(text):
             named.add(id(value))
             hits.append(_hit("AP105", value, f"Possible hardcoded secret assigned to {name}.",  # type: ignore[arg-type]

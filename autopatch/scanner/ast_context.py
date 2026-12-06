@@ -7,6 +7,7 @@ compiled to bytecode, imported or executed.
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass
 
 from autopatch.models import AstContext
 from autopatch.models.common import MAX_CODE_CHARS
@@ -52,15 +53,48 @@ def _size(node: ast.AST) -> int:
     return end - start + 1
 
 
+@dataclass(frozen=True)
+class AstIndex:
+    """Spans of every function/class and statement in a tree, collected in one
+    ``ast.walk``. Build once per file and pass to :func:`build_context`, so
+    each finding filters these lists instead of walking the whole tree again
+    (the per-finding walk made large files quadratic). Nodes keep
+    ``ast.walk`` order, so ties resolve exactly as before."""
+
+    scopes: tuple[tuple[int, int, ast.AST], ...]
+    statements: tuple[tuple[int, int, ast.AST], ...]
+
+    @classmethod
+    def build(cls, tree: ast.Module) -> AstIndex:
+        scopes, statements = [], []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.stmt):
+                start, end = node_span(node)
+                statements.append((start, end, node))
+                if isinstance(node, _SCOPES):
+                    scopes.append((start, end, node))
+        return cls(tuple(scopes), tuple(statements))
+
+    def enclosing_scopes(self, line: int, end_line: int) -> list[ast.AST]:
+        """Function/class nodes containing the lines, ordered outermost first."""
+        found = [(end - start, node) for start, end, node in self.scopes if start <= line and end_line <= end]
+        return [node for _, node in sorted(found, key=lambda item: item[0], reverse=True)]
+
+    def innermost_statement(self, line: int, end_line: int) -> ast.stmt | None:
+        best: tuple[int, ast.AST] | None = None
+        for start, end, node in self.statements:
+            if start <= line and end_line <= end and (best is None or end - start < best[0]):
+                best = (end - start, node)
+        return best[1] if best else None  # type: ignore[return-value]
+
+
 def enclosing_scopes(tree: ast.Module, line: int, end_line: int) -> list[ast.AST]:
     """Function/class nodes containing the lines, ordered outermost first."""
-    scopes = [n for n in ast.walk(tree) if isinstance(n, _SCOPES) and _contains(n, line, end_line)]
-    return sorted(scopes, key=_size, reverse=True)
+    return AstIndex.build(tree).enclosing_scopes(line, end_line)
 
 
 def innermost_statement(tree: ast.Module, line: int, end_line: int) -> ast.stmt | None:
-    stmts = [n for n in ast.walk(tree) if isinstance(n, ast.stmt) and _contains(n, line, end_line)]
-    return min(stmts, key=_size) if stmts else None
+    return AstIndex.build(tree).innermost_statement(line, end_line)
 
 
 def module_imports(parsed: ParsedSource) -> list[str]:
@@ -88,6 +122,7 @@ def build_context(
     end_line: int,
     display_lines: tuple[str, ...] | list[str] | None = None,
     imports: list[str] | None = None,
+    index: AstIndex | None = None,
 ) -> AstContext | None:
     """Return the smallest replaceable unit around the finding.
 
@@ -97,7 +132,9 @@ def build_context(
     node contains the lines.
 
     ``display_lines`` (e.g. with redacted literals) supplies the text; spans
-    always come from the real syntax tree.
+    always come from the real syntax tree. Pass ``index`` (an
+    :class:`AstIndex` of the same tree) when building many contexts for one
+    file.
     """
     tree = parsed.tree
     if tree is None or line < 1 or line > len(parsed.lines):
@@ -105,12 +142,14 @@ def build_context(
     end_line = max(line, min(end_line, len(parsed.lines)))
     text_lines = parsed.lines if display_lines is None else display_lines
 
-    scopes = enclosing_scopes(tree, line, end_line)
+    if index is None:
+        index = AstIndex.build(tree)
+    scopes = index.enclosing_scopes(line, end_line)
     chosen: ast.AST | None = None
     if scopes and _size(scopes[-1]) <= MAX_CONTEXT_LINES:
         chosen = scopes[-1]
     else:
-        stmt = innermost_statement(tree, line, end_line)
+        stmt = index.innermost_statement(line, end_line)
         if stmt is not None and _size(stmt) <= MAX_CONTEXT_LINES:
             chosen = stmt
     if chosen is None:

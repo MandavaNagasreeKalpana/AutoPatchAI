@@ -311,3 +311,38 @@ Bandit, fake Groq SDK, no network).
 
 **Not yet done:** a run against the real Groq model (needs `GROQ_API_KEY` in
 `.env`; to be run only with the user's approval).
+
+---
+
+## M2.2: Scanner validation fixes (branch `fix/scanner-perf-bytes-password`)
+
+**Why:** an independent validation run (2026-12-06, verdict PASS WITH ISSUES)
+found two bugs.
+
+1. **[Medium] Context building was quadratic.** `build_context` walked the
+   whole syntax tree for every finding, so one file with 800 findings took
+   13-29 s while Bandit itself took 0.8 s.
+   - **Fix:** `ast_context.AstIndex` collects every function/class and
+     statement span in one walk; the scanner builds it once per file and passes
+     it to `build_context`. Nodes keep `ast.walk` order, so ties resolve as
+     before. `Path.resolve` is also cached per file name within a scan.
+   - **Result:** 800 findings in one file about 1.0 s; 300 files / 600
+     findings 1.9 s. Scan output is byte-identical on the benchmark and on the
+     validation's safe and adversarial cases.
+2. **[Low-Medium] `password = b"..."` was reported by nothing.** AP105 left
+   every password-style name to Bandit, but Bandit B105-B107 only check text.
+   - **Fix:** AP105 still defers *text* values under those names to Bandit
+     but reports *bytes* values (assignment, keyword, default). Where Bandit
+     does flag a bytes value (a dict entry), the existing same-line check
+     drops the duplicate.
+
+**Tests:** `tests/unit/test_scanner_validation_fixes.py` (10; 9 fail on the
+previous `main`). Equivalence is checked against a copy of the old tree-walk
+logic for every line range of a tricky file.
+
+**Verified:** 851 passed, 3 skipped. Benchmark 9/9 with output identical to
+the validation run. `git diff --check` and `uv lock --check` passed.
+
+**Not changed:** the documented redaction limitations from the validation
+(credential phrases in ordinary strings, secrets in SQL text under neutral
+column names, passwords inside URLs, plainly named variables).
