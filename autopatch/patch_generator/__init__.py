@@ -6,6 +6,13 @@ refuses serialization.
 """
 
 from .agent import PatchGeneratorAgent
+from .batch import (
+    BatchResult,
+    FindingOutcome,
+    SourceReadError,
+    generate_for_scan,
+    read_project_file,
+)
 from .context import PatchContext, build_patch_context
 from .diff import ParsedDiff, apply_diff, parse_unified_diff
 from .errors import (
@@ -42,6 +49,11 @@ from .schema import (
 
 __all__ = [
     "SYSTEM_PROMPT",
+    "BatchResult",
+    "FindingOutcome",
+    "SourceReadError",
+    "generate_for_scan",
+    "read_project_file",
     "ContextTooLargeError",
     "DiffApplyError",
     "DiffFormatError",

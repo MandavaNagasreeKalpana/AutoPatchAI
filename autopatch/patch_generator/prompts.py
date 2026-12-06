@@ -78,6 +78,36 @@ CATEGORY_GUIDANCE: dict[VulnerabilityCategory, str] = {
     ),
 }
 
+# Extra advice for rules whose safe fix is specific to one library. Looked up
+# by rule ID only (never printed), so untrusted metadata cannot reach it.
+RULE_GUIDANCE: dict[str, str] = {
+    "B614": (
+        "For torch.load, keep the call and pass weights_only=True so only tensors and "
+        "plain containers can be loaded. Do not switch to pickle or another pickle-based loader."
+    ),
+    "AP301": (
+        "Replace yaml.unsafe_load with yaml.safe_load, and yaml.unsafe_load_all or "
+        "yaml.load_all with yaml.safe_load_all."
+    ),
+    "AP302": (
+        "For numpy.load, keep the call and use allow_pickle=False (the default), or remove the "
+        "argument. If object arrays are truly required, say so under 'limitations' instead of "
+        "enabling pickle."
+    ),
+    "AP303": (
+        "joblib.load unpickles its input. Replace it with a loader that does not execute code: "
+        "a data format such as JSON/NumPy (allow_pickle=False) for data, or a safe model format "
+        "the project can adopt (declare any new library under 'new_dependencies'). Do not keep "
+        "joblib.load behind a check: the call itself must be removed."
+    ),
+}
+
+
+def remediation_guidance(category: VulnerabilityCategory, rule_id: str) -> str:
+    """Category advice plus rule-specific advice when one exists."""
+    extra = RULE_GUIDANCE.get(rule_id)
+    return f"{CATEGORY_GUIDANCE[category]} {extra}" if extra else CATEGORY_GUIDANCE[category]
+
 RESPONSE_FORMAT = """\
 Return a JSON object with exactly these keys:
 {
@@ -136,7 +166,7 @@ def build_messages(
         f"- flagged lines: {finding.line}-{end_line}",
         "- file, rule, enclosing scope and scanner description: see the untrusted source block",
         "",
-        f"REMEDIATION GUIDANCE: {CATEGORY_GUIDANCE[category]}",
+        f"REMEDIATION GUIDANCE: {remediation_guidance(category, finding.rule_id)}",
         "",
     ]
     if clean_guidance:
