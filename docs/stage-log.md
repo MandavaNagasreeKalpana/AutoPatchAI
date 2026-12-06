@@ -277,3 +277,37 @@ lines, and scan JSON identical to before. `git diff --check` and
 **Known limits:** `yaml.full_load`, `pickle`-based loaders in other libraries
 (e.g. `dill` via aliases Bandit misses, `cloudpickle`) and secrets in names that
 do not look secret are still not detected. AST rules see one file at a time.
+
+---
+
+## M3B.1: Patch Generator batch run and CLI (branch `feature/patch-generator-batch-cli`)
+
+**Why:** the agent could only be used one finding at a time from Python, and
+its prompt had no advice for the loaders the Scanner now detects.
+
+**Built (inside `autopatch/patch_generator/`, plus the shared CLI):**
+- `prompts.py`: `RULE_GUIDANCE` adds rule-specific fix advice for B614
+  (`weights_only=True`), AP301 (`yaml.safe_load`), AP302
+  (`allow_pickle=False`) and AP303 (replace `joblib.load`). It is looked up by
+  rule ID, never printed from metadata.
+- `batch.py` (new): `generate_for_scan` runs the agent over every supported
+  finding of a `ScanResult`, reading files read-only with
+  `read_project_file` (inside the root, regular file, size-limited). Failures
+  are isolated per finding, unexpected errors are reported by type only,
+  quota exhaustion skips the rest, and `--dry-run` builds contexts/prompts
+  without the LLM. `BatchResult.to_report()` is report-safe;
+  `patched_sources` stays in memory.
+- `cli.py`: new `autopatch patch PROJECT [-o report.json] [--dry-run]
+  [--finding ID] [--limit N] [-e GLOB] [--ignore-nosec]`. Checks Groq settings
+  before scanning, never writes the project, and refuses to overwrite a
+  scanned file.
+
+**Tests:** `tests/integration/test_patch_generator_batch_cli.py` (20; real
+Bandit, fake Groq SDK, no network).
+
+**Verified:** 841 passed, 3 skipped. A dry run on the 9 benchmark samples gives
+9/9 ready with no `fake-benchmark` value in the report. `git diff --check` and
+`uv lock --check` passed. No dependencies added.
+
+**Not yet done:** a run against the real Groq model (needs `GROQ_API_KEY` in
+`.env`; to be run only with the user's approval).

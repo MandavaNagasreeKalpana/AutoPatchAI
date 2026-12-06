@@ -243,6 +243,7 @@ autopatch/patch_generator/
 ├─ diff.py     strict single-file unified-diff parser; in-memory application
 ├─ safety.py   AST-only checks: syntax, dangerous references, dependencies, category checks
 ├─ agent.py    PatchGeneratorAgent: context -> prompt -> Groq -> diff -> checks -> Patch
+├─ batch.py    generate_for_scan: one candidate per finding of a scan, failures isolated
 └─ errors.py   PatchGenerationError and its subclasses
 ```
 
@@ -270,6 +271,39 @@ holder = result.patched_source        # EXECUTION-ONLY: real patched file, in me
 
 The agent receives the finding and the file's text from the caller and never
 reads or writes files itself.
+
+### Whole scan: `autopatch patch`
+
+```powershell
+uv run autopatch patch path/to/project --dry-run -o patches.json   # no LLM calls
+uv run autopatch patch path/to/project -o patches.json             # needs GROQ_API_KEY + GROQ_MODEL
+uv run autopatch patch path/to/project --limit 3 --finding finding-abc123def456
+```
+
+- Scans the project, then asks for **one UNVERIFIED candidate per supported
+  finding**. **It never modifies the project**: files are only read.
+- `--dry-run` builds every context and prompt (all redaction and safety checks)
+  without contacting Groq. Use it first, and when no key is configured.
+- Without Groq settings (and without `--dry-run`) it stops **before** scanning.
+- One failing finding does not stop the others. If Groq reports the quota is
+  exhausted, the remaining findings are marked `skipped`.
+- The JSON report has the scan result plus, per finding, `status`
+  (`generated`, `ready`, `failed`, `skipped`), a safe error type/message, the
+  stale-source notes, and for generated ones the **redacted** candidate. The
+  real patched files (`PatchedSource`) are never written.
+- Candidates for the same file are each made against the scanned file: apply
+  one, then rescan before the next.
+- Exit codes: `0` all succeeded, `1` some failed or were skipped, `2`
+  configuration, scan or report-writing error.
+
+The same in Python: `generate_for_scan(scan, agent, dry_run=False, finding_ids=None,
+limit=None)` returns a `BatchResult` (`.to_report()` is report-safe;
+`.patched_sources` maps `patch_id` to the execution-only `PatchedSource`).
+
+**Rule-specific advice.** Besides the category guidance, the prompt adds advice
+for library-specific fixes: `torch.load(..., weights_only=True)` (B614),
+`yaml.safe_load`/`safe_load_all` (AP301), `numpy.load(..., allow_pickle=False)`
+(AP302) and replacing `joblib.load` (AP303).
 
 **Two outputs, kept apart on purpose:**
 
